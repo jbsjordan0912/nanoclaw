@@ -1594,11 +1594,15 @@ async def kalshi_ws_proxy(websocket: WebSocket, ticker: str = "", game_key: str 
         try:
             import websockets as ws_lib
             async with ws_lib.connect(KALSHI_WS_URL, additional_headers=auth_headers) as kws:
-                await kws.send(json.dumps({
-                    "id": 1,
-                    "cmd": "subscribe",
-                    "params": {"channels": ["ticker"], "market_tickers": tickers},
-                }))
+                # An NFL game has ~900 markets: subscribe in batches rather
+                # than one very large command.
+                for i in range(0, len(tickers), 200):
+                    await kws.send(json.dumps({
+                        "id": i // 200 + 1,
+                        "cmd": "subscribe",
+                        "params": {"channels": ["ticker"], "market_tickers": tickers[i:i + 200]},
+                    }))
+                announced = False
                 while not stop.is_set():
                     try:
                         raw = await asyncio.wait_for(kws.recv(), timeout=30)
@@ -1608,6 +1612,9 @@ async def kalshi_ws_proxy(websocket: WebSocket, ticker: str = "", game_key: str 
                     data = json.loads(raw)
                     t = data.get("type")
                     if t == "subscribed":
+                        if announced:
+                            continue
+                        announced = True
                         await websocket.send_json({
                             "status": "connected",
                             "tickers": tickers,
@@ -1921,7 +1928,11 @@ async def hr_cancel_game(game_key: str):
 # event_tickers, so we probe each NCAAF series once (cached) to learn which
 # carry the game, then re-read only those events for each snapshot. Prices
 # between snapshots stream over /api/ws/kalshi?cfb_game=...
-CFB_DEFAULT_GAME = "26NOV18CMUBUFF"  # Central Michigan @ Buffalo, 2026-11-18
+CFB_DEFAULT_GAME = "26DEC06SFNYG"  # San Francisco @ NY Giants, 2026-12-06
+# The board was built for college football and now points at an NFL game.
+# Kalshi names both the same way; only the series prefix differs.
+_CFB_PREFIX = "KXNFL"                 # college: "KXNCAAF"
+_CFB_SERIES_PREFIXES = ("KXNFL",)     # college: ("KXNCAAF", "KXCFB")
 _CFB_GAME_RE = re.compile(r"^[0-9A-Z]{6,30}$")
 _CFB_SERIES_TTL = 900.0
 _CFB_SNAPSHOT_TTL = 10.0
@@ -1929,9 +1940,9 @@ _cfb_series_cache = {}     # game -> {"at": float, "series": {series_ticker: tit
 _cfb_snapshot_cache = {}   # game -> {"at": float, "data": dict}
 _cfb_lock = asyncio.Lock()
 
-# Display order by series suffix (after "KXNCAAF"); unknown series sort last.
+# Display order by series suffix (after the prefix); unknown series sort last.
 _CFB_GROUP_ORDER = [
-    "GAME", "SPREAD", "TOTAL", "TEAMTOTAL", "TEAMTD", "FIRSTTDTEAM", "FTTS", "OT",
+    "GAME", "SPREAD", "TOTAL", "TEAMTOTAL", "TEAMTD", "FIRSTTDTEAM", "FTTS", "OT", "TIE", "WINMARGIN", "BOTH",
     "1H", "1HWINNER", "1HSPREAD", "1HTOTAL", "1HTEAMTOTAL", "1HFT",
     "2H", "2HSPREAD", "2HTOTAL",
     "1Q", "1QSPREAD", "1QTOTAL", "1QBTTS", "2Q", "2QSPREAD", "2QTOTAL", "2QBTTS",
@@ -1959,7 +1970,7 @@ async def _cfb_find_series(client, game: str) -> dict:
     candidates = {
         s["ticker"]: s.get("title") or s["ticker"]
         for s in r.json().get("series", [])
-        if s.get("ticker", "").startswith(("KXNCAAF", "KXCFB"))
+        if s.get("ticker", "").startswith(_CFB_SERIES_PREFIXES)
     }
     found, unsure = {}, 0
     sem = asyncio.Semaphore(6)
@@ -2052,18 +2063,18 @@ async def _cfb_snapshot(game: str) -> dict:
                 if s in prev:
                     groups.append(prev[s])
                 continue
-            if s == "KXNCAAFGAME" or title is None:
+            if s == _CFB_PREFIX + "GAME" or title is None:
                 title = (ev.get("title") or "").split(":")[0] or title
             live = [_cfb_market(m) for m in markets if m.get("status") in ("active", "open")]
             if not live:
                 continue
             live.sort(key=_cfb_market_sort_key)
-            short = s[len("KXNCAAF"):] if s.startswith("KXNCAAF") else s
-            name = "Moneyline" if short == "GAME" else re.sub(r"^College Football\s+", "", series[s])
+            short = s[len(_CFB_PREFIX):] if s.startswith(_CFB_PREFIX) else s
+            name = "Moneyline" if short == "GAME" else re.sub(r"^(College|Pro) Football\s+", "", series[s])
             groups.append({"series": s, "event_ticker": f"{s}-{game}", "title": name, "markets": live})
 
         def rank(g):
-            short = g["series"][len("KXNCAAF"):]
+            short = g["series"][len(_CFB_PREFIX):] if g["series"].startswith(_CFB_PREFIX) else g["series"]
             return _CFB_GROUP_ORDER.index(short) if short in _CFB_GROUP_ORDER else len(_CFB_GROUP_ORDER)
 
         groups.sort(key=lambda g: (rank(g), g["title"]))
@@ -2167,8 +2178,8 @@ async def _kalshi_positions_for_game(game: str) -> dict:
 # College football: live game state (ESPN) + multi-market sweeps
 # ---------------------------------------------------------------------------
 
-ESPN_CFB_API = "https://site.api.espn.com/apis/site/v2/sports/football/college-football"
-CFB_DEFAULT_ESPN_EVENT = "401866469"   # Central Michigan @ Buffalo, 2026-11-18
+ESPN_CFB_API = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
+CFB_DEFAULT_ESPN_EVENT = "401873095"   # San Francisco @ NY Giants, 2026-12-06
 _CFB_STATE_TTL = 4.0
 _cfb_state_cache = {}      # espn event id -> {"at": float, "data": dict}
 
@@ -2202,7 +2213,7 @@ async def cfb_state(event: str = CFB_DEFAULT_ESPN_EVENT):
             day = (kick - timedelta(hours=5)).strftime("%Y%m%d")
             sb = await client.get(
                 f"{ESPN_CFB_API}/scoreboard",
-                params={"dates": day, "groups": 80, "limit": 300},
+                params={"dates": day, "limit": 300},
             )
             ev = None
             if sb.status_code == 200:
@@ -4048,8 +4059,10 @@ if feature_on("trades"):
 
 # ---------------------------------------------------------------------------
 # Flow collector (passive two-sided quotes on one game, manual switch) — see flow.py
+# Off since 2026-12-04: the card is gone from the board. Add "flow" to
+# DASH_FEATURES (and put FlowPanel back in App.jsx) to bring it back.
 # ---------------------------------------------------------------------------
-if feature_on("cfb"):
+if feature_on("flow"):
     import flow as _flow
     _flow.configure(_verify_trade_token)
     app.include_router(_flow.router)

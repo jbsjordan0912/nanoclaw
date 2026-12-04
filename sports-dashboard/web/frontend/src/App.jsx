@@ -2,7 +2,6 @@ import { Component, useState, useCallback, useRef, useEffect, useMemo } from 're
 import { mlbLocks, mlbInningLegs, mlbGameLegs } from './mlbRules.js'
 import UpsetsTab from './UpsetsTab.jsx'
 import TradesTab from './TradesTab.jsx'
-import FlowPanel, { useFlow, flowNetPerPair } from './FlowPanel.jsx'
 
 export const API = window.location.hostname === 'localhost'
   ? ''  // proxied via vite dev server
@@ -2707,14 +2706,16 @@ function HRScannerTab() {
   )
 }
 
-// ── College football game board (every Kalshi market for one game) ───────────
-const CFB_GAME = '26NOV18CMUBUFF'  // Central Michigan @ Buffalo, Wed 11/18
-const CFB_TEAMS = ['CMU', 'BUFF'] // away, home: Kalshi's ticker codes
+// ── Football game board (every Kalshi market for one game) ───────────────────
+// Built for college football, now pointed at an NFL game: the names stay CFB_*.
+const CFB_GAME = '26DEC06SFNYG'  // San Francisco @ NY Giants, Sun 12/6
+const CFB_TEAMS = ['SF', 'NYG'] // away, home: Kalshi's ticker codes
+const CFB_PREFIX = 'KXNFL'      // series prefix: KXNFL (pro) or KXNCAAF (college)
 const CFB_SCORE_KEY = `cfb_score_${CFB_GAME}`
 const CFB_SPEND_CHIPS = [10, 25, 50, 100]
 const CFB_SWEEP_BUDGETS = [25, 50, 100, 250]
 const CFB_BUMPS = [[0, 'Ask'], [1, '+1'], [3, '+3'], [5, '+5']]
-const CFB_DEFAULT_OPEN = new Set(['KXNCAAFGAME', 'KXNCAAFSPREAD', 'KXNCAAFTOTAL', 'KXNCAAFTEAMTOTAL', 'KXNCAAFTEAMTD', 'KXNCAAFFIRSTTDTEAM'])
+const CFB_DEFAULT_OPEN = new Set(['GAME', 'SPREAD', 'TOTAL', 'TEAMTOTAL', 'TEAMTD', 'FIRSTTDTEAM'].map(k => CFB_PREFIX + k))
 const CFB_SIDE_COLOR = { yes: '#22c55e', no: '#ef4444' }
 // Game phases for the hand-kept score. `scoreIn` is the phase a new score moves
 // the game to: scoring during a break means the next quarter has started.
@@ -2732,7 +2733,7 @@ const CFB_PHASES = [
   { key: 'final', label: 'Final', period: 5, final: true, scoreIn: null },
 ]
 const CFB_SCORES = [['TD+1', 7, true], ['TD', 6, true], ['FG', 3, false], ['+2', 2, false], ['+1', 1, false]]
-const CFB_BLANK_SCORE = { phase: 'pre', ot: false, lines: { CMU: [0, 0, 0, 0, 0], BUFF: [0, 0, 0, 0, 0] }, tds: { CMU: 0, BUFF: 0 }, firstTd: null }
+const CFB_BLANK_SCORE = { phase: 'pre', ot: false, lines: Object.fromEntries(CFB_TEAMS.map(t => [t, [0, 0, 0, 0, 0]])), tds: Object.fromEntries(CFB_TEAMS.map(t => [t, 0])), firstTd: null }
 // Sweeper periods: [series infix, label, periods counted (null = whole game incl. OT)]
 const CFB_PERIODS = [['GAME', 'Game', null], ['1H', '1H', [1, 2]], ['1Q', 'Q1', [1]], ['2Q', 'Q2', [2]], ['3Q', 'Q3', [3]], ['4Q', 'Q4', [4]]]
 
@@ -2796,7 +2797,7 @@ function cfbLocks(groups, gs) {
   const final = gs.state === 'post'
   const periodDone = (n) => final || gs.period > n || (gs.period === n && gs.ended)
   for (const g of groups) {
-    const kind = g.series.replace(/^KXNCAAF/, '')
+    const kind = g.series.startsWith(CFB_PREFIX) ? g.series.slice(CFB_PREFIX.length) : g.series
     const q = kind.match(/^([1-4])Q/)
     const periods = kind.startsWith('1H') ? [1, 2] : q ? [Number(q[1])] : null
     const done = periods ? periodDone(periods[periods.length - 1]) : final
@@ -2820,7 +2821,8 @@ function cfbLocks(groups, gs) {
         if (done) {
           const [a, b] = CFB_TEAMS
           const pa = cfbPts(gs, a, periods), pb = cfbPts(gs, b, periods)
-          lock = suffix === (pa === pb ? 'TIE' : pa > pb ? a : b) ? 'yes' : 'no'
+          // An NFL game can end tied and its moneyline has no TIE market: leave it alone.
+          if (!(pa === pb && !g.markets.some(x => x.ticker.endsWith('-TIE')))) lock = suffix === (pa === pb ? 'TIE' : pa > pb ? a : b) ? 'yes' : 'no'
         }
       } else if (base === 'TEAMTD' && known) {
         if ((gs.tds[team] || 0) > m.strike) lock = 'yes'
@@ -2843,7 +2845,7 @@ function cfbLocks(groups, gs) {
 // total lines already passed (YES) and lines still totalCushion points away (NO).
 function cfbComboLegs(groups, gs, cfg) {
   const [key, , periods] = CFB_PERIODS.find(p => p[0] === cfg.period)
-  const prefix = key === 'GAME' ? 'KXNCAAF' : `KXNCAAF${key}`
+  const prefix = key === 'GAME' ? CFB_PREFIX : `${CFB_PREFIX}${key}`
   const markets = (s) => groups.find(g => g.series === prefix + s)?.markets || []
   const other = CFB_TEAMS.find(t => t !== cfg.team)
   const margin = cfbPts(gs, cfg.team, periods) - cfbPts(gs, other, periods)
@@ -3102,7 +3104,7 @@ function CFBScoreKeeper({ sc, setSc }) {
   )
 }
 
-function CFBMarketRow({ m, sel, isLine, lock, onPick, flow }) {
+function CFBMarketRow({ m, sel, isLine, lock, onPick }) {
   const btn = (side) => {
     const ask = side === 'yes' ? m.yes_ask : m.no_ask
     const active = sel?.ticker === m.ticker && sel?.side === side
@@ -3143,19 +3145,6 @@ function CFBMarketRow({ m, sel, isLine, lock, onPick, flow }) {
           ) : null}
         </div>
       </div>
-      {flow && (() => {
-        const net = flowNetPerPair(m.yes_bid, m.yes_ask)
-        return (
-          <button onClick={() => flow.toggle(m.ticker, m.label)} title="Flow collector: rest bids on both sides of this market" style={{
-            width: 44, padding: '5px 0', borderRadius: 8, lineHeight: 1.15, cursor: 'pointer',
-            border: `1px solid ${flow.on ? '#a855f7' : '#334155'}`, background: flow.on ? '#a855f722' : '#0f172a',
-            color: flow.on ? '#c084fc' : '#64748b', fontSize: 11, fontWeight: 800,
-          }}>
-            <div style={{ fontSize: 9, fontWeight: 700, opacity: 0.8 }}>MM</div>
-            {net != null ? `${net.toFixed(1)}¢` : '—'}
-          </button>
-        )
-      })()}
       {btn('yes')}
       {btn('no')}
     </div>
@@ -3441,7 +3430,6 @@ function CFBTab() {
   const [sweepBudget, setSweepBudget] = useState(50)
   const [sweepPlan, setSweepPlan] = useState(null)
   const [sweepResult, setSweepResult] = useState(null)
-  const flow = useFlow(API, CFB_GAME, token)
 
   useEffect(() => {
     try { localStorage.setItem(CFB_SCORE_KEY, JSON.stringify(sc)) } catch {}
@@ -3639,9 +3627,9 @@ function CFBTab() {
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 }}>
         <div>
-          <div style={{ fontSize: 13, fontWeight: 800, color: '#e2e8f0' }}>{(snap?.title || 'Central Michigan vs Buffalo').toUpperCase()}</div>
+          <div style={{ fontSize: 13, fontWeight: 800, color: '#e2e8f0' }}>{(snap?.title || 'San Francisco vs New York G').toUpperCase()}</div>
           <div style={{ fontSize: 11, color: '#475569' }}>
-            Wed 11/18 · 7:30 PM ET{snap ? ` · ${snap.market_count} markets · ${snap.groups.length} types` : ''}
+            Sun 12/6 · 1:00 PM ET{snap ? ` · ${snap.market_count} markets · ${snap.groups.length} types` : ''}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -3654,7 +3642,6 @@ function CFBTab() {
 
       <CFBScoreKeeper sc={sc} setSc={setSc} />
 
-      <FlowPanel flow={flow} token={token} onUnlock={() => setShowPin(true)} />
 
       {snap && (
         <>
@@ -3717,7 +3704,6 @@ function CFBTab() {
               <div style={{ padding: '0 10px 6px 4px' }}>
                 {markets.map((m, i) => (
                   <CFBMarketRow key={m.ticker} m={m} sel={sel} isLine={i === lineIdx} lock={locks[m.ticker]}
-                    flow={flow.st ? { on: flow.st.enabled.includes(m.ticker), toggle: (t, l) => flow.toggle(t, `${g.title} · ${l}`) } : null}
                     onPick={(mk, side) => pick(mk, side, g.title)} />
                 ))}
               </div>
@@ -5424,7 +5410,7 @@ const ALL_TABS = [
   { id: 'sim',      label: '⚾ Sim',       el: () => <AtBatTab /> },
   { id: 'batch',    label: '📊 1K',        el: () => <BatchSimTab /> },
   { id: 'plakata',  label: '💥 PitchPulse', el: () => <PlakataTab /> },
-  { id: 'cfb',      label: '🏟️ CFB',       el: () => <CFBTab /> },
+  { id: 'cfb',      label: '🏟️ NFL',       el: () => <CFBTab /> },
   { id: 'mlb',      label: '⚾ Board',     el: () => <MLBBoardTab /> },
   { id: 'nhl',      label: '🏒 Leafs',     el: () => <NHLTab /> },
   { id: 'upsets',   label: '🎓 Upsets',    el: () => <UpsetsTab /> },
