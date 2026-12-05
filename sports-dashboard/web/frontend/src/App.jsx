@@ -2840,6 +2840,41 @@ function cfbLocks(groups, gs) {
   return locks
 }
 
+// Player props: which box-score numbers each Kalshi series counts. The
+// "…PROT" (protected) series share their plain series' lines.
+const CFB_PROP_STATS = {
+  REC: ['rec'], RECYDS: ['recYds'], LONGREC: ['longRec'], RSHYDS: ['rushYds'], RSHATT: ['rushAtt'],
+  RRYDS: ['rushYds', 'recYds'], PASSYDS: ['passYds'], PASSATT: ['passAtt'], PASSCOMP: ['passComp'],
+  PASSTDS: ['passTds'], PASSINT: ['passInt'], TD: ['rushTds', 'recTds', 'retTds', 'defTds'],
+}
+const CFB_PROP_YARDS = new Set(['RECYDS', 'LONGREC', 'RSHYDS', 'RRYDS', 'PASSYDS'])
+const cfbName = (n) => (n || '').toLowerCase().replace(/[.'’]/g, '').replace(/\s+(jr|sr|ii|iii|iv|v)$/, '').replace(/[^a-z]+/g, ' ').trim()
+
+// Lines a player has already passed, from the live box score -> YES locks, plus
+// each prop market's current number. Yardage can come back (a loss, a spot
+// correction), so a yards line only counts once it is `buffer` yards behind;
+// catches, attempts and TDs count as soon as they are over the line.
+function cfbPropLocks(groups, players, buffer) {
+  const locks = {}, now = {}
+  if (!players?.length) return { locks, now }
+  const byName = Object.fromEntries(players.map(p => [cfbName(p.name), p]))
+  for (const g of groups) {
+    if (!g.series.startsWith(CFB_PREFIX)) continue
+    const kind = g.series.slice(CFB_PREFIX.length).replace(/PROT$/, '')
+    const stats = CFB_PROP_STATS[kind]
+    if (!stats) continue
+    for (const m of g.markets) {
+      if (m.strike == null || !m.label.includes(':')) continue
+      const p = byName[cfbName(m.label.split(':')[0])]
+      if (!p) continue
+      const v = stats.reduce((s, k) => s + (p[k] || 0), 0)
+      now[m.ticker] = v
+      if (CFB_PROP_YARDS.has(kind) ? v - m.strike >= buffer : v > m.strike) locks[m.ticker] = 'yes'
+    }
+  }
+  return { locks, now }
+}
+
 // The sweeper for one period: spread lines `team` has covered by spreadCushion
 // (YES) and the other side's lines they'd need that many points to flip (NO);
 // total lines already passed (YES) and lines still totalCushion points away (NO).
@@ -3104,7 +3139,7 @@ function CFBScoreKeeper({ sc, setSc }) {
   )
 }
 
-function CFBMarketRow({ m, sel, isLine, lock, onPick }) {
+function CFBMarketRow({ m, sel, isLine, lock, now, onPick }) {
   const btn = (side) => {
     const ask = side === 'yes' ? m.yes_ask : m.no_ask
     const active = sel?.ticker === m.ticker && sel?.side === side
@@ -3137,6 +3172,7 @@ function CFBMarketRow({ m, sel, isLine, lock, onPick }) {
           )}
         </div>
         <div style={{ fontSize: 10, color: '#475569' }}>
+          {now != null && <span style={{ color: '#38bdf8', fontWeight: 700 }}>now {now} · </span>}
           {spread != null ? `spread ${spread}¢` : 'one-sided'} · vol {m.volume.toLocaleString()}
           {m.pos ? (
             <span style={{ color: m.pos > 0 ? CFB_SIDE_COLOR.yes : CFB_SIDE_COLOR.no, fontWeight: 700 }}>
@@ -3435,6 +3471,21 @@ function CFBTab() {
     try { localStorage.setItem(CFB_SCORE_KEY, JSON.stringify(sc)) } catch {}
   }, [sc])
 
+  // Live player stats (ESPN box score) for the prop markets
+  const [stats, setStats] = useState(null)
+  const [propBuf, setPropBuf] = useState(() => Number(localStorage.getItem('cfb_prop_buffer') ?? 5))
+  const [, setTick] = useState(0)
+  useEffect(() => { try { localStorage.setItem('cfb_prop_buffer', String(propBuf)) } catch {} }, [propBuf])
+  useEffect(() => {
+    let alive = true
+    const load = () => fetch(`${API}/api/cfb/players`).then(r => r.json())
+      .then(d => { if (alive && !d.error) setStats(d) }).catch(() => {})
+    load()
+    const t = setInterval(load, 4000)
+    const age = setInterval(() => setTick(n => n + 1), 5000)   // so stale stats drop their locks
+    return () => { alive = false; clearInterval(t); clearInterval(age) }
+  }, [])
+
   // Snapshot every 30s picks up new/closed markets; the socket carries prices between.
   useEffect(() => {
     let alive = true
@@ -3512,21 +3563,29 @@ function CFBTab() {
 
   const groups = snap ? snap.groups.map(g => ({ ...g, markets: g.markets.map(withLive) })) : []
   const gs = cfbGameState(sc)
-  const locks = cfbLocks(groups, gs)
+  const scoreLocks = cfbLocks(groups, gs)
+  // Player numbers older than 20s are not trusted to call a line passed.
+  const statsAge = stats?.fetched_at ? (Date.now() - new Date(stats.fetched_at).getTime()) / 1000 : null
+  const statsLive = !!stats && stats.state !== 'pre' && statsAge != null && statsAge < 20
+  const props = cfbPropLocks(groups, statsLive ? stats.players : null, propBuf)
+  const locks = { ...scoreLocks, ...props.locks }
   const pregame = gs.state === 'pre'
 
   const askFor = (m, side) => (side === 'yes' ? m.yes_ask : m.no_ask)
-  const lockLegs = (series) => groups
+  const lockLegs = (series, from = locks) => groups
     .filter(g => !series || g.series === series)
     .flatMap(g => g.markets
-      .filter(m => locks[m.ticker] && askFor(m, locks[m.ticker]) != null)
-      .map(m => ({ ticker: m.ticker, side: locks[m.ticker], label: m.label, ask: askFor(m, locks[m.ticker]), kind: 'LOCK' })))
-  const allLockLegs = lockLegs(null)
+      .filter(m => from[m.ticker] && askFor(m, from[m.ticker]) != null)
+      .map(m => ({ ticker: m.ticker, side: from[m.ticker], label: m.label.includes(':') ? `${m.label} · ${g.title}` : m.label, ask: askFor(m, from[m.ticker]), kind: 'LOCK' })))
+  const allLockLegs = lockLegs(null, scoreLocks)
+  const propLegs = lockLegs(null, props.locks)
   const leader = [...CFB_TEAMS].sort((a, b) => gs.scores[b] - gs.scores[a])[0]
 
   let sweepLegs = [], combo = null
   if (sweep?.kind === 'locks') {
-    sweepLegs = lockLegs(sweep.series).filter(l => l.ask <= sweepMax)
+    // The server takes at most 60 markets per sweep: keep the cheapest.
+    sweepLegs = lockLegs(sweep.series, sweep.props ? props.locks : sweep.series ? locks : scoreLocks)
+      .filter(l => l.ask <= sweepMax).sort((a, b) => a.ask - b.ask).slice(0, 60)
   } else if (sweep?.kind === 'combo') {
     combo = cfbComboLegs(groups, gs, sweep)
     sweepLegs = combo.legs
@@ -3618,7 +3677,7 @@ function CFBTab() {
   const expanded = (s) => open[s] ?? CFB_DEFAULT_OPEN.has(s)
   const setAll = (v) => setOpen(Object.fromEntries((snap?.groups || []).map(g => [g.series, v])))
   const canLocks = !pregame && allLockLegs.length > 0
-  const nLocked = Object.keys(locks).length
+  const nLocked = Object.keys(scoreLocks).length
 
   return (
     <div style={{ animation: 'fadeIn 0.3s ease' }}>
@@ -3659,6 +3718,21 @@ function CFBTab() {
           <div style={{ fontSize: 10, color: '#475569', marginBottom: 10 }}>
             {pregame ? 'Sweeps unlock once you move the game state past Pregame.'
               : `${nLocked} markets decided by your score.`}
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 }}>
+            <button disabled={!propLegs.length} onClick={() => openSweep({ kind: 'locks', props: true, series: null, title: 'Player lines passed' })} style={{
+              ...cfbChip(propLegs.length > 0), flex: 1, padding: '9px 0', opacity: propLegs.length ? 1 : 0.5, cursor: propLegs.length ? 'pointer' : 'default',
+            }}>🏈 Sweep props passed ({propLegs.length})</button>
+            <span style={{ fontSize: 10, color: '#94a3b8' }}>yard buffer</span>
+            <button onClick={() => setPropBuf(b => Math.max(0, b - 1))} style={{ ...cfbChip(false), flex: 'none', width: 34, padding: '6px 0' }}>−</button>
+            <span style={{ fontSize: 13, fontWeight: 800, color: '#e2e8f0', minWidth: 18, textAlign: 'center' }}>{propBuf}</span>
+            <button onClick={() => setPropBuf(b => Math.min(30, b + 1))} style={{ ...cfbChip(false), flex: 'none', width: 34, padding: '6px 0' }}>+</button>
+          </div>
+          <div style={{ fontSize: 10, color: statsLive ? '#38bdf8' : '#475569', marginBottom: 10 }}>
+            {!stats ? 'Player stats: waiting for ESPN…'
+              : stats.state === 'pre' ? `Player stats (ESPN) start at kickoff · ${stats.detail || ''}`
+              : statsLive ? `Player stats live from ESPN · ${stats.detail || ''} · ${stats.players.length} players · ${Math.round(statsAge)}s old`
+              : 'Player stats are stale: prop locks off until ESPN answers again.'}
           </div>
         </>
       )}
@@ -3703,7 +3777,7 @@ function CFBTab() {
             {isOpen && (
               <div style={{ padding: '0 10px 6px 4px' }}>
                 {markets.map((m, i) => (
-                  <CFBMarketRow key={m.ticker} m={m} sel={sel} isLine={i === lineIdx} lock={locks[m.ticker]}
+                  <CFBMarketRow key={m.ticker} m={m} sel={sel} isLine={i === lineIdx} lock={locks[m.ticker]} now={props.now[m.ticker]}
                     onPick={(mk, side) => pick(mk, side, g.title)} />
                 ))}
               </div>

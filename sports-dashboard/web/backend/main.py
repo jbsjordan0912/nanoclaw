@@ -2284,6 +2284,74 @@ async def cfb_state(event: str = CFB_DEFAULT_ESPN_EVENT):
     return data
 
 
+# Player box score for the prop markets. ESPN's summary carries every player's
+# running line (yards, catches, attempts, TDs) and updates a few seconds after
+# each play is ruled; OddsBlaze has odds only, no stat feed.
+_CFB_PLAYERS_TTL = 3.0
+_cfb_players_cache = {}    # espn event id -> {"at": float, "data": dict}
+_CFB_STAT_KEYS = {
+    "passing": {"passingYards": "passYds", "passingTouchdowns": "passTds", "interceptions": "passInt"},
+    "rushing": {"rushingAttempts": "rushAtt", "rushingYards": "rushYds", "rushingTouchdowns": "rushTds"},
+    "receiving": {"receptions": "rec", "receivingYards": "recYds", "receivingTouchdowns": "recTds",
+                  "longReception": "longRec"},
+    "kickReturns": {"kickReturnTouchdowns": "retTds"},
+    "puntReturns": {"puntReturnTouchdowns": "retTds"},
+    "defensive": {"defensiveTouchdowns": "defTds"},
+}
+
+
+def _cfb_players_from_summary(summary: dict) -> list:
+    players = {}
+    for team in (summary.get("boxscore") or {}).get("players") or []:
+        abbr = ((team.get("team") or {}).get("abbreviation") or "").upper()
+        for cat in team.get("statistics") or []:
+            wanted = _CFB_STAT_KEYS.get(cat.get("name"))
+            if not wanted:
+                continue
+            keys = cat.get("keys") or []
+            for a in cat.get("athletes") or []:
+                ath = a.get("athlete") or {}
+                pid = str(ath.get("id") or ath.get("displayName"))
+                row = players.setdefault(pid, {"name": ath.get("displayName") or "", "team": abbr})
+                for k, v in zip(keys, a.get("stats") or []):
+                    if k == "completions/passingAttempts" and "/" in str(v):
+                        comp, att = str(v).split("/", 1)
+                        row["passComp"], row["passAtt"] = _cfb_int(comp), _cfb_int(att)
+                    elif k in wanted:
+                        row[wanted[k]] = row.get(wanted[k], 0) + _cfb_int(v)
+    return list(players.values())
+
+
+@app.get("/api/cfb/players")
+async def cfb_players(event: str = CFB_DEFAULT_ESPN_EVENT):
+    """Every player's running stat line for the game, from ESPN's public feed."""
+    if not event.isdigit():
+        return {"error": "bad event id", "players": []}
+    cached = _cfb_players_cache.get(event)
+    if cached and time.time() - cached["at"] < _CFB_PLAYERS_TTL:
+        return cached["data"]
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(f"{ESPN_CFB_API}/summary", params={"event": event})
+            r.raise_for_status()
+            summary = r.json()
+    except Exception as e:
+        # No stale fallback: the board must not call a line passed off old numbers.
+        return {"error": str(e), "players": []}
+    comp = ((summary.get("header") or {}).get("competitions") or [{}])[0]
+    stype = (comp.get("status") or {}).get("type") or {}
+    data = {
+        "event": event,
+        "state": stype.get("state"),          # pre | in | post
+        "detail": stype.get("shortDetail") or stype.get("detail"),
+        "players": _cfb_players_from_summary(summary),
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _cfb_players_cache[event] = {"at": time.time(), "data": data}
+    return data
+
+
 # A sweep buys one side of many markets at once: the cheapest asks across all of
 # them first, each at or under one max price, until the budget runs out. Every
 # order is immediate-or-cancel, so nothing rests on the book afterwards.
