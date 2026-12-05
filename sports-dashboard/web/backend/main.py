@@ -2565,7 +2565,17 @@ async def cfb_sweep_execute(req: CfbSweepRequest):
 # each NHL series is probed for {series}-{game}. Game codes are yyMONdd plus
 # the away and home team codes, e.g. 26SEP30NYITOR. Player props (goalscorer,
 # saves, points) are deliberately left off the board.
-NHL_TEAM = "TOR"
+NHL_TEAM = "NYR"
+_NHL_SHORT_CODES = ("LA", "NJ", "SJ", "TB")   # Kalshi's two-letter team codes
+
+
+def _nhl_teams(game: str):
+    """(away, home) from a game code. Codes are 2 or 3 letters: 26DEC07NJNYR."""
+    rest = game[7:]
+    n = 2 if len(rest) == 4 or (len(rest) == 5 and rest[:2] in _NHL_SHORT_CODES) else 3
+    return rest[:n], rest[n:]
+
+
 _NHL_GAME_RE = re.compile(r"^\d{2}[A-Z]{3}\d{2}[A-Z]{4,8}$")
 NHL_BOARD_SERIES = [
     ("KXNHLGAME", "Moneyline"), ("KXNHLSPREAD", "Puck line"), ("KXNHLTOTAL", "Total goals"),
@@ -2650,7 +2660,7 @@ async def _nhl_snapshot(game: str) -> dict:
         data = {
             "game": game,
             "title": title or game,
-            "away": game[7:10], "home": game[10:],
+            "away": _nhl_teams(game)[0], "home": _nhl_teams(game)[1],
             "groups": groups,
             "market_count": sum(len(g["markets"]) for g in groups),
             "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -2684,13 +2694,15 @@ async def nhl_games(team: str = NHL_TEAM):
                         params["cursor"] = cursor
                     r = await _cfb_get(client, f"{KALSHI_API_BASE}/events", params)
                     if r.status_code != 200:
-                        break
+                        # Rate limited (the football warm-up bursts at startup):
+                        # answer with what we had and try again next call.
+                        return {"error": f"Kalshi {r.status_code}", "team": team, "games": _nhl_games_cache["games"] if _nhl_games_cache.get("team") == team else []}
                     body = r.json()
                     for ev in body.get("events", []):
                         code = ev.get("event_ticker", "").split("-")[-1]
                         if not _NHL_GAME_RE.match(code):
                             continue
-                        away, home = code[7:10], code[10:]
+                        away, home = _nhl_teams(code)
                         if team not in (away, home):
                             continue
                         d = _nhl_code_date(code)

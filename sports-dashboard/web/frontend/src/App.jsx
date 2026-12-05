@@ -3812,7 +3812,14 @@ function CFBTab() {
 // and SO one goal at most), NHL lock rules, a period/game sweeper that adds the
 // moneyline, and two "goal-jump" cards that buy a team's moneyline the moment
 // they score, up to a target win% minus an edge buffer.
-const NHL_TEAM = 'TOR'
+const NHL_TEAM = 'NYR'
+const NHL_PIN_GAME = '26DEC07NJNYR'   // New Jersey @ NY Rangers, Mon 12/7: opens by default while it's listed
+// Kalshi team codes are 2 or 3 letters (26DEC07NJNYR): split the pair accordingly
+const nhlTeams = (code) => {
+  const rest = code.slice(7)
+  const n = rest.length === 4 || (rest.length === 5 && ['LA', 'NJ', 'SJ', 'TB'].includes(rest.slice(0, 2))) ? 2 : 3
+  return [rest.slice(0, n), rest.slice(n)]
+}
 const NHL_SCORE_PREFIX = 'nhl_score_'
 const NHL_DEFAULT_OPEN = new Set(['KXNHLGAME', 'KXNHLSPREAD', 'KXNHLTOTAL', 'KXNHLTEAMTOTAL'])
 const NHL_COLS = ['P1', 'P2', 'P3', 'OT', 'SO']
@@ -4242,17 +4249,22 @@ function NHLTab() {
   const [sweepPlan, setSweepPlan] = useState(null)
   const [sweepResult, setSweepResult] = useState(null)
 
-  // Leafs schedule from Kalshi; default to today's game, else the next one
+  // Team schedule from Kalshi; default to the pinned game, else today's, else the next one
   useEffect(() => {
-    fetch(`${API}/api/nhl/games`).then(r => r.json()).then(d => {
+    let alive = true, timer
+    const load = () => fetch(`${API}/api/nhl/games`).then(r => r.json()).then(d => {
+      if (!alive) return
       const list = d.games || []
+      if (!list.length) { timer = setTimeout(load, 5000); return }   // Kalshi rate limit: ask again
       setGames(list)
-      setGame(g => (g && list.some(x => x.code === g)) ? g : (list.find(x => x.date === d.today) || list[0])?.code || '')
-    }).catch(e => setErr(e.message))
+      setGame(g => (g && list.some(x => x.code === g)) ? g : (list.find(x => x.code === NHL_PIN_GAME) || list.find(x => x.date === d.today) || list[0])?.code || '')
+    }).catch(e => alive && setErr(e.message))
+    load()
+    return () => { alive = false; clearTimeout(timer) }
   }, [])
   useEffect(() => { if (game) localStorage.setItem('nhl_board_game', game) }, [game])
 
-  const teams = useMemo(() => game ? [game.slice(7, 10), game.slice(10)] : [], [game])
+  const teams = useMemo(() => game ? nhlTeams(game) : [], [game])
   const scoreKey = NHL_SCORE_PREFIX + game
   const [sc, setSc] = useState(null)
   useEffect(() => {
@@ -4413,7 +4425,7 @@ function NHLTab() {
         <select value={game} onChange={e => setGame(e.target.value)} style={{
           flex: 1, padding: '9px 10px', borderRadius: 8, background: '#0f172a', border: '1px solid #334155', color: '#f1f5f9', fontSize: 13, fontWeight: 700,
         }}>
-          {!games.length && <option value="">Loading Leafs games...</option>}
+          {!games.length && <option value="">Loading games...</option>}
           {games.map(g => <option key={g.code} value={g.code}>{g.date} · {g.title}</option>)}
         </select>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flex: 'none' }}>
@@ -5486,7 +5498,7 @@ const ALL_TABS = [
   { id: 'plakata',  label: '💥 PitchPulse', el: () => <PlakataTab /> },
   { id: 'cfb',      label: '🏟️ NFL',       el: () => <CFBTab /> },
   { id: 'mlb',      label: '⚾ Board',     el: () => <MLBBoardTab /> },
-  { id: 'nhl',      label: '🏒 Leafs',     el: () => <NHLTab /> },
+  { id: 'nhl',      label: '🏒 Rangers',     el: () => <NHLTab /> },
   { id: 'upsets',   label: '🎓 Upsets',    el: () => <UpsetsTab /> },
   { id: 'trades',   label: '🏈 Trades',    el: () => <TradesTab /> },
   { id: 'spring',   label: '🌸 Odds',      el: () => <SpringOddsTab /> },
